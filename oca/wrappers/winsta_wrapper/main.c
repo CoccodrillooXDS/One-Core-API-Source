@@ -31,6 +31,14 @@ static BOOL (WINAPI *pWinStationRegisterNotificationEvent)(HANDLE, ULONG_PTR*, D
 
 WINE_DEFAULT_DEBUG_CHANNEL(winsta);
 
+/* Keep the one-argument ABI used by legacy Beep callers. */
+HANDLE WINAPI _WinStationBeepOpen(ULONG LogonId)
+{
+	(void)LogonId;
+	SetLastError(ERROR_CALL_NOT_IMPLEMENTED);
+	return NULL;
+}
+
 /**************************************************************************
  *           WinStationUnRegisterNotificationEvent   (WINSTA.@)
  */

@@ -76,7 +76,7 @@
 @ stdcall _NWLogonQueryAdmin(ptr ptr ptr)
 @ stdcall _NWLogonSetAdmin(ptr ptr ptr)
 @ stdcall _WinStationAnnoyancePopup(ptr ptr)
-@ stdcall _WinStationBeepOpen(ptr ptr ptr)
+@ stdcall _WinStationBeepOpen(ptr)
 @ stdcall _WinStationBreakPoint(ptr ptr ptr)
 @ stdcall _WinStationCallback(ptr ptr ptr)
 @ stdcall _WinStationCheckForApplicationName(ptr ptr ptr ptr ptr ptr ptr ptr ptr ptr ptr ptr)
