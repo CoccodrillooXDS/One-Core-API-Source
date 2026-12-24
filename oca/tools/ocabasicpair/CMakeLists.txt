@@ -1,0 +1,6 @@
+if(ARCH STREQUAL "i386")
+    add_executable(ocabasicpair OcaBasicPair.c)
+    set_target_properties(ocabasicpair PROPERTIES OUTPUT_NAME "OcaBasicPair")
+    set_module_type(ocabasicpair win32gui UNICODE ENTRYPOINT wmainCRTStartup)
+    add_importlibs(ocabasicpair setupapi user32 advapi32 kernel32 msvcrt ntdll)
+endif()
