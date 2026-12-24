@@ -2,7 +2,9 @@
 #include "profile.h"
 
 #define KEYNAME L"SOFTWARE\\OCAPI\\BasicPair"
-#define EVENT L"SYSTEM\\CurrentControlSet\\Services\\EventLog\\System\\BasicRender"
+#define EVENT                                                                                                \
+    (indexNow ? L"SYSTEM\\CurrentControlSet\\Services\\EventLog\\System\\BasicDisplay"                       \
+              : L"SYSTEM\\CurrentControlSet\\Services\\EventLog\\System\\BasicRender")
 #define MARK L"OcaBasicPairOwner"
 #define RUN L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run"
 #define RESTART 3010
@@ -61,6 +63,18 @@ typedef struct
     WCHAR inf[32];
     ID infId, sysId;
 } ITEM;
+/* PREPARE owns no PnP resources. MANAGED interlocks direct rollback.
+   QUIESCING precedes any SCM change. ROLLBACK and ABORTED only collect
+   stopped resources. PARKED preserves external registrations for upgrade. */
+enum
+{
+    PREPARE,
+    MANAGED,
+    QUIESCING,
+    ROLLBACK,
+    PARKED,
+    ABORTED
+};
 typedef struct
 {
     DWORD version, removing, uncertain;
@@ -68,6 +82,7 @@ typedef struct
     ITEM item[2];
     DWORD pending, borrowed, phase;
     BYTE workerHash[32];
+    PACKAGE_ID package[2];
 } JOURNAL;
 static JOURNAL state;
 static ITEM *rec;
@@ -77,6 +92,31 @@ static int choose(int i)
     indexNow = i;
     rec = &state.item[i];
     return paths(i);
+}
+#define sysRef (state.package[indexNow].driverHash)
+#define infRef (state.package[indexNow].infHash)
+static int validPackage(const PACKAGE_ID *p)
+{
+    static const BYTE empty[32] = {0};
+    return p->hasEvent <= 1 && p->section[0] && !p->section[MAX_PATH - 1] && p->actual[0] &&
+           !p->actual[MAX_PATH - 1] && memcmp(p->driverHash, empty, 32) && memcmp(p->infHash, empty, 32);
+}
+/* A replacement package never changes the identity of an owned file.
+   Only a fresh transaction or a parked legacy lease may acquire hashes. */
+static int readPackage(void)
+{
+    PACKAGE_ID supplied[2];
+    int i;
+    for (i = 0; i < 2; i++)
+    {
+        YES(choose(i) && packageIdentity(&supplied[i]) && validPackage(&supplied[i]));
+    }
+    if (journal && state.version == 3)
+        return !memcmp(state.package, supplied, sizeof(supplied));
+    if (journal && !(state.version == 2 && state.borrowed && state.removing && state.phase == PARKED))
+        return 0;
+    memcpy(state.package, supplied, sizeof(supplied));
+    return 1;
 }
 static int save(void)
 {
@@ -99,7 +139,7 @@ static int validFlags(int i, const ITEM *r)
         return 1;
     if (f & ~(INF | FILECOPY | NODE | SVC | LOGSOURCE))
         return 0;
-    if ((f & LOGSOURCE) && i)
+    if ((f & LOGSOURCE) && !state.package[i].hasEvent)
         return 0;
     if ((f & NODE) && !(f & FILECOPY))
         return 0;
@@ -113,13 +153,16 @@ static int load(int write)
         return 1;
     YES(!e);
     YES(!RegQueryValueExW(journal, L"Receipt", NULL, &type, (BYTE *)&state, &n) && type == REG_BINARY &&
-        n == sizeof(state) && state.version == 2);
+        ((n == sizeof(state) && state.version == 3 && validPackage(&state.package[0]) &&
+          validPackage(&state.package[1])) ||
+         (n == FIELD_OFFSET(JOURNAL, package) && state.version == 2 && state.borrowed && state.removing &&
+          !state.uncertain && state.phase == PARKED)));
     YES(validFlags(0, &state.item[0]) && validFlags(1, &state.item[1]));
     if (state.borrowed &&
         (state.item[0].flags || state.item[1].flags || state.item[0].inf[31] || state.item[1].inf[31]))
         return 0;
     if (state.uncertain > NODE || state.removing > 1 || state.pending > 1 || state.borrowed > 1 ||
-        state.phase > 5)
+        state.phase > ABORTED)
         return 0;
     return 1;
 }
@@ -142,7 +185,7 @@ static int begin(void)
     e = RegCreateKeyExW(HKEY_LOCAL_MACHINE, KEYNAME, 0, NULL, 0, KEY_READ | KEY_WRITE, &sa, &journal, &disp);
     LocalFree(sd);
     YES(!e && disp == REG_CREATED_NEW_KEY);
-    state.version = 2;
+    state.version = 3;
     return save();
 }
 /* An interrupted API call must never cause a later invocation to adopt an unknown object. */
@@ -295,8 +338,7 @@ static int binding(HDEVINFO h, SP_DEVINFO_DATA *d, int owned)
         return 0;
     ok = getstr(k, L"InfPath", name) && getstr(k, L"InfSection", section);
     RegCloseKey(k);
-    return ok && !_wcsicmp(section, target->section) && oemPath(name) &&
-           matches(oem, infRef, target->cbInf) &&
+    return ok && sectionMatches(&state.package[indexNow], section) && oemPath(name) && matches(oem, infRef) &&
            (!owned || (!_wcsicmp(name, rec->inf) && identity(oem, &rec->infId, 0)));
 }
 static int inspectNode(int owned, int *started)
@@ -338,6 +380,10 @@ static int inspect(int i)
     YES(choose(i));
     owned = rec->flags != 0;
     YES(inventory(1, 1, &found));
+    if (observing && !journal && (found || !absent(target->svcKey)) && !validPackage(&state.package[i]))
+    {
+        YES(readPackage() && choose(i));
+    }
     present[i] = found;
     ready[i] = 0;
     running[i] = SERVICE_STOPPED;
@@ -346,7 +392,7 @@ static int inspect(int i)
     if (observing && !journal && !found && !absent(target->svcKey))
     {
         YES(scm(READCFG, &starts[i], &running[i]) && starts[i] == SERVICE_DISABLED);
-        YES(matches(sys, sysRef, target->cbSys));
+        YES(matches(sys, sysRef));
         residual = 1;
         wprintf(L"%ls disabled; root removed, service still registered.\n", service);
         return 1;
@@ -356,7 +402,7 @@ static int inspect(int i)
     if (owned)
     {
         YES(found == !!(rec->flags & NODE));
-        YES(oemPath(rec->inf) && identity(oem, &rec->infId, 0) && matches(oem, infRef, target->cbInf));
+        YES(oemPath(rec->inf) && identity(oem, &rec->infId, 0) && matches(oem, infRef));
         if (rec->flags & FILECOPY)
             YES(identity(sys, &rec->sysId, 0));
         if (rec->flags & SVC)
@@ -365,14 +411,14 @@ static int inspect(int i)
             YES(ownKey(EVENT, 0) && eventOK(1));
     }
     if (found || (rec->flags & FILECOPY))
-        YES(matches(sys, sysRef, target->cbSys));
+        YES(matches(sys, sysRef));
     else
         YES(missingFile(sys));
     if (found || (rec->flags & SVC))
         YES(scm(READCFG, &starts[i], &running[i]));
     else
         YES(absent(target->svcKey));
-    if (!i && !(rec->flags & LOGSOURCE))
+    if (state.package[i].hasEvent && !(rec->flags & LOGSOURCE))
     {
         if (found)
             YES(eventOK(0));
@@ -396,11 +442,12 @@ static int publishInf(void)
     int fresh;
     dest[0] = 0;
     YES(changing(INF));
+    YES(matches(sourceInf, infRef));
     fresh = SetupCopyOEMInfW(sourceInf, dir, SPOST_PATH, SP_COPY_NOOVERWRITE, dest, MAX_PATH, NULL, NULL);
     if (!fresh && GetLastError() != ERROR_FILE_EXISTS)
         return apierror(L"SetupCopyOEMInfW", GetLastError());
     name = wcsrchr(dest, L'\\');
-    YES(name && oemPath(name + 1) && !_wcsicmp(dest, oem) && matches(dest, infRef, target->cbInf));
+    YES(name && oemPath(name + 1) && !_wcsicmp(dest, oem) && matches(dest, infRef));
     YES(identity(dest, &rec->infId, 1));
     wcscpy(rec->inf, name + 1);
     return changed(INF, fresh);
@@ -408,7 +455,8 @@ static int publishInf(void)
 static int registerNode(HDEVINFO h, SP_DEVINFO_DATA *d)
 {
     int found;
-    YES(inventory(0, 0, &found) && absent(target->svcKey) && (indexNow || absent(EVENT)));
+    YES(inventory(0, 0, &found) && absent(target->svcKey) &&
+        (!state.package[indexNow].hasEvent || absent(EVENT)));
     YES(SetupDiCreateDeviceInfoW(h, instance, &SystemClass, NULL, NULL, 0, d) && exactid(h, d));
     YES(SetupDiSetDeviceRegistryPropertyW(h, d, SPDRP_HARDWAREID, (const BYTE *)hardwareMulti,
                                           target->cbHardware));
@@ -416,10 +464,11 @@ static int registerNode(HDEVINFO h, SP_DEVINFO_DATA *d)
     YES(SetupDiCallClassInstaller(DIF_REGISTERDEVICE, h, d) && exactid(h, d) && hwmatch(h, d));
     YES(ownermark(h, d, state.token, 1));
     YES(changed(NODE, 1));
-    YES(selectdriver(h, d) && changing(NODE) && installselected(h, d));
+    YES(matches(oem, infRef) && selectdriver(h, d, &state.package[indexNow]) && changing(NODE) &&
+        installselected(h, d));
     YES(ownermark(h, d, state.token, 0) && binding(h, d, 1));
     YES(ownKey(target->svcKey, 1));
-    if (!indexNow)
+    if (state.package[indexNow].hasEvent)
     {
         YES(eventOK(0) && ownKey(EVENT, 1));
         rec->flags |= LOGSOURCE;
@@ -434,9 +483,8 @@ static int stage(int i)
     int ok;
     YES(choose(i) && !rec->flags && !present[i]);
     YES(publishInf());
-    YES(changing(FILECOPY));
-    YES(CopyFileW(sourceSys, sys, TRUE) && matches(sys, sysRef, target->cbSys) &&
-        identity(sys, &rec->sysId, 1));
+    YES(matches(sourceSys, sysRef) && changing(FILECOPY));
+    YES(CopyFileW(sourceSys, sys, TRUE) && matches(sys, sysRef) && identity(sys, &rec->sysId, 1));
     YES(changed(FILECOPY, 1));
     memset(&d, 0, sizeof(d));
     d.cbSize = sizeof(d);
@@ -617,7 +665,7 @@ static int retire(int i)
         {
             DWORD err;
             SetLastError(ERROR_SUCCESS);
-            if (!identity(sys, &rec->sysId, 0) || !matches(sys, sysRef, target->cbSys))
+            if (!identity(sys, &rec->sysId, 0) || !matches(sys, sysRef))
             {
                 err = GetLastError();
                 if (err == ERROR_SHARING_VIOLATION || err == ERROR_LOCK_VIOLATION)
@@ -640,7 +688,7 @@ static int retire(int i)
         progress(L"Retire unused OEM INF");
         YES(oemPath(rec->inf));
         if (!missingFile(oem))
-            YES(identity(oem, &rec->infId, 0) && matches(oem, infRef, target->cbInf) &&
+            YES(identity(oem, &rec->infId, 0) && matches(oem, infRef) &&
                 SetupUninstallOEMInfW(rec->inf, 0, NULL));
         YES(changed(INF, 0));
     }
@@ -652,18 +700,6 @@ static int retire(int i)
 #define GUARD L"RemovalRequired"
 #define RUNNAME L"OCABasicPairRecovery"
 #define AFTER L"SOFTWARE\\OCAPI\\BasicPair\\SameBoot"
-/* PREPARE owns no PnP resources. MANAGED interlocks direct rollback.
-   QUIESCING precedes any SCM change. ROLLBACK and ABORTED only collect
-   stopped resources. PARKED preserves external registrations for upgrade. */
-enum
-{
-    PREPARE,
-    MANAGED,
-    QUIESCING,
-    ROLLBACK,
-    PARKED,
-    ABORTED
-};
 static WCHAR self[MAX_PATH], worker[MAX_PATH], spun[MAX_PATH], payload[MAX_PATH];
 static int workerName(void)
 {
@@ -745,6 +781,20 @@ static int route(int redirect)
     RegCloseKey(k);
     return ok;
 }
+/* The installer owns stack compatibility. Its opt-in is removed on
+   rollback. Recovery of disabled resources never requires the payload. */
+static int installerReady(void)
+{
+    HKEY key;
+    DWORD type, value, n = sizeof(value);
+    int ok;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, ARP, 0, KEY_QUERY_VALUE, &key))
+        return 0;
+    ok = !RegQueryValueExW(key, L"BasicPairEnabled", NULL, &type, (BYTE *)&value, &n) && type == REG_DWORD &&
+         n == sizeof(value) && value == 1;
+    RegCloseKey(key);
+    return ok;
+}
 static int guardedPackage(void)
 {
     WCHAR file[MAX_PATH], line[512];
@@ -778,11 +828,11 @@ static int arm(void)
     }
     if (state.phase == PREPARE)
     {
-        YES(digest(self, state.workerHash, 0) && save());
+        YES(digest(self, state.workerHash) && save());
         if (!CopyFileW(self, worker, TRUE))
             YES(GetLastError() == ERROR_FILE_EXISTS);
     }
-    YES(matches(worker, state.workerHash, 0) && schedule(1) && route(1));
+    YES(matches(worker, state.workerHash) && schedule(1) && route(1));
     YES(guard(1));
     state.phase = MANAGED;
     return save();
@@ -806,7 +856,7 @@ static int forget(void)
     YES(guard(0) && schedule(0));
     if (!missingFile(worker))
     {
-        YES(matches(worker, state.workerHash, 0));
+        YES(matches(worker, state.workerHash));
         if (!DeleteFileW(worker) && !MoveFileExW(worker, NULL, MOVEFILE_DELAY_UNTIL_REBOOT))
         {
             schedule(1);
@@ -861,15 +911,14 @@ static int reconcile(void)
             if (ok && !absent(target->svcKey))
             {
                 ok = !_wcsicmp(svc, service) && binding(h, &d, 1) && identity(sys, &rec->sysId, 0) &&
-                     matches(sys, sysRef, target->cbSys) &&
-                     (ownKey(target->svcKey, 0) || ownKey(target->svcKey, 1));
+                     matches(sys, sysRef) && (ownKey(target->svcKey, 0) || ownKey(target->svcKey, 1));
                 if (ok)
                     rec->flags |= SVC;
             }
             SetupDiDestroyDeviceInfoList(h);
             YES(ok);
             rec->flags |= NODE;
-            if (!indexNow && !absent(EVENT))
+            if (state.package[indexNow].hasEvent && !absent(EVENT))
             {
                 YES(eventOK(0) && (ownKey(EVENT, 0) || ownKey(EVENT, 1)));
                 rec->flags |= LOGSOURCE;
@@ -887,8 +936,8 @@ static int lease(int i, int remember)
     int found, started;
     ID id;
     WCHAR *name;
-    YES(choose(i) && inventory(1, 1, &found) && found && inspectNode(0, &started) &&
-        matches(sys, sysRef, target->cbSys) && identity(sys, &rec->sysId, remember));
+    YES(choose(i) && inventory(1, 1, &found) && found && inspectNode(0, &started) && matches(sys, sysRef) &&
+        identity(sys, &rec->sysId, remember));
     name = wcsrchr(oem, L'\\');
     YES(name && validName(name + 1));
     if (remember)
@@ -908,7 +957,7 @@ static int changeStart(int i, int enable)
         YES(lease(i, 0));
     else if (!(rec->flags & SVC) || absent(target->svcKey))
         return absent(target->svcKey);
-    YES(identity(sys, &rec->sysId, 0) && matches(sys, sysRef, target->cbSys));
+    YES(identity(sys, &rec->sysId, 0) && matches(sys, sysRef));
     YES(scm(enable ? ENABLE : DISABLE, &start, &run));
     YES(!RegOpenKeyExW(HKEY_LOCAL_MACHINE, target->svcKey, 0, KEY_READ, &k));
     ok = !RegFlushKey(k);
@@ -936,7 +985,7 @@ static int suspendPair(void)
 }
 static int resumePair(void)
 {
-    YES(guard(1));
+    YES(installerReady() && guardedPackage() && guard(1));
     YES(changeStart(0, 1) && changeStart(1, 1));
     state.removing = 0;
     return phase(MANAGED) && schedule(0);
@@ -1125,7 +1174,7 @@ static int sweep(void)
         Sleep(delays[retries++]);
         if (GetTickCount() - began >= 30000)
             break;
-        YES(absent(AFTER) && matches(worker, state.workerHash, 0));
+        YES(absent(AFTER) && matches(worker, state.workerHash));
     }
     polling = 0;
     if (result != 1)
@@ -1153,7 +1202,7 @@ static int notifyRollback(void)
     DWORD one = 1, done, n, type, i;
     if (!journal || !state.removing || state.phase != QUIESCING)
         return 1;
-    YES(!_wcsicmp(dir, payload) && matches(self, state.workerHash, 0));
+    YES(!_wcsicmp(dir, payload) && matches(self, state.workerHash));
     YES(!RegOpenKeyExW(HKEY_LOCAL_MACHINE, AFTER, 0, KEY_SET_VALUE | KEY_QUERY_VALUE, &k));
     if (!RegSetValueExW(k, L"Started", 0, REG_DWORD, (BYTE *)&one, sizeof(one)))
     {
@@ -1209,7 +1258,7 @@ static int startUninstaller(void)
     }
     if (!confirmed && !beganRollback() && !absent(ARP))
     {
-        if ((!launched || code == ERROR_CANCELLED || code == 1602) && guardedPackage() && activeProfile())
+        if ((!launched || code == ERROR_CANCELLED || code == 1602) && guardedPackage() && installerReady())
             YES(resumePair());
         return 0;
     }
@@ -1248,17 +1297,16 @@ static int deploy(void)
 }
 static int install(void)
 {
-    int i;
-    YES(activeProfile() && guardedPackage());
-    for (i = 0; i < 2; i++)
-        YES(choose(i) && matches(sourceInf, infRef, target->cbInf) &&
-            matches(sourceSys, sysRef, target->cbSys));
+    YES(installerReady() && guardedPackage());
+    if (!journal || !state.removing || state.borrowed)
+        YES(readPackage());
     if (journal && state.removing)
     {
         YES(absent(AFTER));
         if (state.borrowed)
         {
             YES(lease(0, 0) && lease(1, 0));
+            state.version = 3;
             YES(arm() && resumePair());
             return 1;
         }
@@ -1266,6 +1314,7 @@ static int install(void)
         RegCloseKey(journal);
         journal = NULL;
         memset(&state, 0, sizeof(state));
+        YES(readPackage());
     }
     if (!reconcile())
         return 0;
@@ -1289,18 +1338,18 @@ static int recover(void)
 {
     if (!journal)
         return 1;
-    YES(!_wcsicmp(self, worker) && matches(worker, state.workerHash, 0));
+    YES(!_wcsicmp(self, worker) && matches(worker, state.workerHash));
     if (state.removing)
     {
         if (!absent(AFTER))
             return RESTART;
         if (state.phase == QUIESCING && !absent(ARP))
         {
-            if (activeProfile() && guardedPackage())
+            if (installerReady() && guardedPackage())
                 return resumePair();
             return 0;
         }
-        if (!absent(ARP) && activeProfile() && guardedPackage() && state.phase == ROLLBACK)
+        if (!absent(ARP) && installerReady() && guardedPackage() && state.phase == ROLLBACK)
         {
             WCHAR launcher[MAX_PATH], cmd[MAX_PATH];
             STARTUPINFOW si;
@@ -1384,10 +1433,10 @@ static int run(const WCHAR *verb)
         return notifyRollback();
     if (!_wcsicmp(verb, L"uninstall"))
     {
-        YES(journal && !_wcsicmp(self, worker) && matches(worker, state.workerHash, 0));
+        YES(journal && !_wcsicmp(self, worker) && matches(worker, state.workerHash));
         if (!suspendPair())
         {
-            if (state.removing && state.phase == QUIESCING && activeProfile())
+            if (state.removing && state.phase == QUIESCING && installerReady() && guardedPackage())
                 resumePair();
             return 0;
         }

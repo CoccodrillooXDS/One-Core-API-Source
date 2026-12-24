@@ -13,52 +13,26 @@ static const GUID SystemClass = {
     0x4d36e97d, 0xe325, 0x11ce, {0xbf, 0xc1, 0x08, 0x00, 0x2b, 0xe1, 0x03, 0x18}};
 
 #include <sddl.h>
-static const BYTE inf0[32] = {0x26, 0x86, 0x2a, 0xf8, 0xcb, 0x6b, 0x1b, 0x6a, 0x78, 0x16, 0xe3,
-                              0x0f, 0x33, 0x6f, 0xff, 0x5a, 0xf1, 0xfe, 0x7d, 0x0a, 0xe9, 0x2d,
-                              0xb1, 0xf4, 0xc5, 0xb7, 0x14, 0x3b, 0xc1, 0x1d, 0xf4, 0x55};
-#define size_inf0 3256u
-static const BYTE file0[32] = {0x21, 0x3d, 0x1f, 0x91, 0x15, 0xd9, 0x29, 0xe2, 0x10, 0x3d, 0x19,
-                               0x3b, 0xef, 0x72, 0xbd, 0x14, 0xba, 0x08, 0x28, 0xa3, 0x62, 0x9f,
-                               0x99, 0x94, 0x0f, 0x42, 0xb0, 0x79, 0x89, 0xdc, 0xac, 0x49};
-#define size_file0 24576u
-static const BYTE inf1[32] = {0xae, 0x5f, 0x8f, 0xb5, 0xc0, 0xc8, 0x32, 0x87, 0xf4, 0x76, 0xa8,
-                              0x79, 0x02, 0x96, 0x2e, 0xac, 0x54, 0x3a, 0xeb, 0x47, 0x56, 0x77,
-                              0xa8, 0xd3, 0x80, 0x67, 0xc2, 0xb1, 0xa5, 0x28, 0x95, 0xba};
-#define size_inf1 4274u
-static const BYTE file1[32] = {0x8a, 0xfa, 0x1f, 0x97, 0x09, 0x49, 0x4d, 0xf7, 0xd5, 0x41, 0x86,
-                               0x8b, 0x3a, 0x9c, 0x90, 0x41, 0xe8, 0x3b, 0xa7, 0xf0, 0x26, 0x05,
-                               0xd8, 0x6a, 0x1d, 0xe8, 0x4f, 0x3b, 0xe7, 0x90, 0x5c, 0x7d};
-#define size_file1 42496u
-
 typedef struct
 {
-    const WCHAR *id, *hw, *hwMulti, *name, *section, *inf, *driver, *svcKey;
-    const BYTE *infBytes, *sysBytes;
-    DWORD cbInf, cbSys, cbHardware;
+    const WCHAR *id, *hw, *hwMulti, *name, *inf, *driver, *svcKey;
+    DWORD cbHardware;
 } TARGET;
-#define ROW(n, lower, sectionName, i)                                                                        \
+#define ROW(n, lower)                                                                                        \
     {L"ROOT\\" n L"\\0000",                                                                                  \
      L"ROOT\\" n,                                                                                            \
      L"ROOT\\" n L"\0",                                                                                      \
      n,                                                                                                      \
-     sectionName,                                                                                            \
      L"\\" lower L".inf",                                                                                    \
      L"\\" n L".sys",                                                                                        \
      L"SYSTEM\\CurrentControlSet\\Services\\" n,                                                             \
-     inf##i,                                                                                                 \
-     file##i,                                                                                                \
-     size_inf##i,                                                                                            \
-     size_file##i,                                                                                           \
      sizeof(L"ROOT\\" n L"\0")}
-static const TARGET pair[] = {ROW(L"BasicRender", L"basicrender", L"BasicRender", 0),
-                              ROW(L"BasicDisplay", L"basicdisplay", L"MSBDD_Fallback", 1)};
+static const TARGET pair[] = {ROW(L"BasicRender", L"basicrender"), ROW(L"BasicDisplay", L"basicdisplay")};
 static const TARGET *target;
 #define instance (target->id)
 #define hardware (target->hw)
 #define hardwareMulti (target->hwMulti)
 #define service (target->name)
-#define sysRef (target->sysBytes)
-#define infRef (target->infBytes)
 static WCHAR dir[MAX_PATH], sourceInf[MAX_PATH], sourceSys[MAX_PATH], oem[MAX_PATH], sys[MAX_PATH],
     windows[MAX_PATH];
 static int copystr(WCHAR *out, const WCHAR *in)
@@ -87,18 +61,17 @@ static int paths(int i)
     return join(sourceInf, dir, target->inf) && join(sourceSys, dir, target->driver) &&
            join(base, windows, L"\\System32\\drivers") && join(sys, base, target->driver);
 }
-static int digest(const WCHAR *path, BYTE *value, DWORD size)
+static int digest(const WCHAR *path, BYTE *value)
 {
     BYTE buf[8192];
-    DWORD n, high = 0, len = 32;
+    DWORD n, len = 32;
     int ok = 0;
     HCRYPTPROV providerHandle = 0;
     HCRYPTHASH hash = 0;
     HANDLE h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
     if (h == INVALID_HANDLE_VALUE)
         return 0;
-    if ((!size || (GetFileSize(h, &high) == size && !high)) &&
-        CryptAcquireContextW(&providerHandle, NULL, NULL, PROV_RSA_AES, CRYPT_VERIFYCONTEXT) &&
+    if (CryptAcquireContextW(&providerHandle, NULL, NULL, PROV_RSA_AES, CRYPT_VERIFYCONTEXT) &&
         CryptCreateHash(providerHandle, CALG_SHA_256, 0, 0, &hash))
     {
         while (ReadFile(h, buf, sizeof(buf), &n, NULL))
@@ -119,10 +92,10 @@ static int digest(const WCHAR *path, BYTE *value, DWORD size)
     CloseHandle(h);
     return ok;
 }
-static int matches(const WCHAR *path, const BYTE *data, DWORD size)
+static int matches(const WCHAR *path, const BYTE *data)
 {
     BYTE value[32];
-    return digest(path, value, size) && !memcmp(value, data, 32);
+    return digest(path, value) && !memcmp(value, data, 32);
 }
 static int hardwarecheck(HDEVINFO h, SP_DEVINFO_DATA *d, int exact)
 {
@@ -234,7 +207,175 @@ static void checkpoint(const WCHAR *name)
     wprintf(L"%ls\n", name);
     fflush(stdout);
 }
-static int selectdriver(HDEVINFO h, SP_DEVINFO_DATA *d)
+/* The installer selects a compatible pair. Validate the package contract
+   before registration and retain its exact contents for later comparisons.
+   These digests establish continuity, not publisher trust. */
+typedef struct
+{
+    BYTE driverHash[32], infHash[32];
+    WCHAR section[MAX_PATH], actual[MAX_PATH];
+    DWORD hasEvent;
+} PACKAGE_ID;
+
+static int nativeDriver(HANDLE file)
+{
+    IMAGE_DOS_HEADER dos;
+    IMAGE_NT_HEADERS32 nt;
+    LARGE_INTEGER length;
+    DWORD got, i;
+    IMAGE_SECTION_HEADER section;
+    if (!GetFileSizeEx(file, &length) || !ReadFile(file, &dos, sizeof(dos), &got, NULL) ||
+        got != sizeof(dos) || dos.e_magic != IMAGE_DOS_SIGNATURE || dos.e_lfanew < (LONG)sizeof(dos) ||
+        length.QuadPart < (LONGLONG)dos.e_lfanew + sizeof(nt) ||
+        SetFilePointer(file, dos.e_lfanew, NULL, FILE_BEGIN) != (DWORD)dos.e_lfanew ||
+        !ReadFile(file, &nt, sizeof(nt), &got, NULL) || got != sizeof(nt))
+        return 0;
+    if (!(nt.Signature == IMAGE_NT_SIGNATURE && nt.FileHeader.Machine == IMAGE_FILE_MACHINE_I386 &&
+          (nt.FileHeader.Characteristics & IMAGE_FILE_EXECUTABLE_IMAGE) &&
+          nt.FileHeader.SizeOfOptionalHeader >= sizeof(nt.OptionalHeader) && nt.FileHeader.NumberOfSections &&
+          nt.OptionalHeader.Magic == IMAGE_NT_OPTIONAL_HDR32_MAGIC &&
+          nt.OptionalHeader.Subsystem == IMAGE_SUBSYSTEM_NATIVE && nt.OptionalHeader.AddressOfEntryPoint &&
+          nt.OptionalHeader.AddressOfEntryPoint < nt.OptionalHeader.SizeOfImage &&
+          nt.OptionalHeader.SizeOfHeaders <= length.QuadPart &&
+          nt.OptionalHeader.SizeOfHeaders >=
+              (ULONGLONG)dos.e_lfanew + sizeof(DWORD) + sizeof(IMAGE_FILE_HEADER) +
+                  nt.FileHeader.SizeOfOptionalHeader +
+                  nt.FileHeader.NumberOfSections * sizeof(IMAGE_SECTION_HEADER)))
+        return 0;
+    if (SetFilePointer(file, nt.FileHeader.SizeOfOptionalHeader - sizeof(nt.OptionalHeader), NULL,
+                       FILE_CURRENT) == INVALID_SET_FILE_POINTER)
+        return 0;
+    for (i = 0; i < nt.FileHeader.NumberOfSections; i++)
+    {
+        if (!ReadFile(file, &section, sizeof(section), &got, NULL) || got != sizeof(section))
+            return 0;
+        if ((section.Characteristics & IMAGE_SCN_MEM_EXECUTE) &&
+            nt.OptionalHeader.AddressOfEntryPoint >= section.VirtualAddress &&
+            nt.OptionalHeader.AddressOfEntryPoint - section.VirtualAddress < section.SizeOfRawData &&
+            section.PointerToRawData >= nt.OptionalHeader.SizeOfHeaders &&
+            (LONGLONG)section.PointerToRawData + section.SizeOfRawData <= length.QuadPart)
+            return 1;
+    }
+    return 0;
+}
+
+static int infField(INFCONTEXT *line, DWORD index, WCHAR *value)
+{
+    return SetupGetStringFieldW(line, index, value, MAX_PATH, NULL) && value[0];
+}
+static int infNumber(HINF inf, const WCHAR *section, const WCHAR *key, int expected)
+{
+    INFCONTEXT line;
+    INT value;
+    return SetupFindFirstLineW(inf, section, key, &line) && SetupGetIntField(&line, 1, &value) &&
+           value == expected;
+}
+static int serviceSection(HINF inf, PACKAGE_ID *id)
+{
+    INFCONTEXT line;
+    WCHAR name[MAX_PATH], spec[MAX_PATH], path[MAX_PATH], relative[MAX_PATH];
+    INT flags;
+    if (!join(name, id->actual, L".Services") || SetupGetLineCountW(inf, name) != 1 ||
+        !SetupFindFirstLineW(inf, name, L"AddService", &line) || !infField(&line, 1, spec) ||
+        _wcsicmp(spec, service) || !SetupGetIntField(&line, 2, &flags) || !(flags & SPSVCINST_ASSOCSERVICE) ||
+        !infField(&line, 3, spec))
+        return 0;
+    if (SetupGetFieldCount(&line) >= 4)
+    {
+        if (!SetupGetStringFieldW(&line, 4, name, MAX_PATH, NULL))
+            return 0;
+        if (name[0])
+        {
+            if (SetupGetLineCountW(inf, name) <= 0)
+                return 0;
+            id->hasEvent = 1;
+        }
+    }
+    if (!infNumber(inf, spec, L"ServiceType", SERVICE_KERNEL_DRIVER) ||
+        !infNumber(inf, spec, L"StartType", SERVICE_SYSTEM_START) ||
+        !infNumber(inf, spec, L"ErrorControl", SERVICE_ERROR_IGNORE) ||
+        !SetupFindFirstLineW(inf, spec, L"LoadOrderGroup", &line) || !infField(&line, 1, name) ||
+        _wcsicmp(name, L"Video") || !SetupFindFirstLineW(inf, spec, L"ServiceBinary", &line) ||
+        !infField(&line, 1, path) || !join(relative, L"%12%", target->driver))
+        return 0;
+    return !_wcsicmp(path, sys) || !_wcsicmp(path, relative);
+}
+
+/* Resolve the x86 model and its DDInstall section from the supplied INF.
+   SetupAPI still selects exactly one compatible driver from the OEM copy. */
+static int packageModel(HINF inf, PACKAGE_ID *id)
+{
+    INFCONTEXT line;
+    WCHAR base[MAX_PATH], models[MAX_PATH], value[MAX_PATH];
+    DWORD fields, i;
+    if (SetupGetLineCountW(inf, L"Manufacturer") != 1 ||
+        !SetupFindFirstLineW(inf, L"Manufacturer", NULL, &line) || !infField(&line, 1, base))
+        return 0;
+    fields = SetupGetFieldCount(&line);
+    if (fields == 1)
+    {
+        if (!copystr(models, base))
+            return 0;
+    }
+    else
+    {
+        for (i = 2; i <= fields; i++)
+        {
+            if (!infField(&line, i, value))
+                return 0;
+            if (!_wcsicmp(value, L"NTx86"))
+                break;
+        }
+        if (i > fields || !join(models, base, L".NTx86"))
+            return 0;
+    }
+    return SetupGetLineCountW(inf, models) == 1 && SetupFindFirstLineW(inf, models, NULL, &line) &&
+           infField(&line, 1, id->section) && infField(&line, 2, value) && !_wcsicmp(value, hardware) &&
+           SetupDiGetActualSectionToInstallW(inf, id->section, id->actual, MAX_PATH, NULL, NULL) &&
+           serviceSection(inf, id);
+}
+static int packageIdentity(PACKAGE_ID *id)
+{
+    GUID guid;
+    WCHAR cls[MAX_PATH];
+    HINF inf;
+    HANDLE image, metadata;
+    int ok = 0;
+    memset(id, 0, sizeof(*id));
+    image = CreateFileW(sourceSys, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING,
+                        FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    if (image == INVALID_HANDLE_VALUE)
+        return 0;
+    metadata = CreateFileW(sourceInf, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING,
+                           FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    if (metadata != INVALID_HANDLE_VALUE)
+    {
+        BY_HANDLE_FILE_INFORMATION a, b;
+        if (GetFileInformationByHandle(image, &a) && GetFileInformationByHandle(metadata, &b) &&
+            !((a.dwFileAttributes | b.dwFileAttributes) &
+              (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) &&
+            nativeDriver(image) && SetupDiGetINFClassW(sourceInf, &guid, cls, MAX_PATH, NULL) &&
+            IsEqualGUID(&guid, &SystemClass) && !_wcsicmp(cls, L"System"))
+        {
+            inf = SetupOpenInfFileW(sourceInf, L"System", INF_STYLE_WIN4, NULL);
+            if (inf != INVALID_HANDLE_VALUE)
+            {
+                ok = packageModel(inf, id) && digest(sourceSys, id->driverHash) &&
+                     digest(sourceInf, id->infHash);
+                SetupCloseInfFile(inf);
+            }
+        }
+        CloseHandle(metadata);
+    }
+    CloseHandle(image);
+    return ok;
+}
+static int sectionMatches(const PACKAGE_ID *id, const WCHAR *section)
+{
+    return !_wcsicmp(section, id->section) || !_wcsicmp(section, id->actual);
+}
+
+static int selectdriver(HDEVINFO h, SP_DEVINFO_DATA *d, const PACKAGE_ID *package)
 {
     SP_DEVINSTALL_PARAMS_W p;
     SP_DRVINFO_DATA_W drv, chosen;
@@ -270,8 +411,8 @@ static int selectdriver(HDEVINFO h, SP_DEVINFO_DATA *d)
         memset(detail, 0, need);
         detail->cbSize = sizeof(*detail);
         if (!SetupDiGetDriverInfoDetailW(h, d, &drv, detail, need, NULL) ||
-            _wcsicmp(detail->InfFileName, oem) || _wcsicmp(detail->SectionName, target->section) ||
-            _wcsicmp(detail->HardwareID, hardware) || drv.DriverVersion != 0x0006000223f04000ui64)
+            _wcsicmp(detail->InfFileName, oem) || !sectionMatches(package, detail->SectionName) ||
+            _wcsicmp(detail->HardwareID, hardware))
         {
             free(detail);
             detail = NULL;
